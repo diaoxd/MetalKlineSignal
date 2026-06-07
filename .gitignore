@@ -1,0 +1,23 @@
+# Build outputs
+Debug/
+Release/
+Release_64/
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.sdf
+*.suo
+*.wsuo
+*.user
+
+# VS
+.vs/
+*.vcxproj.user
+*.slnLaunch.user
+
+# IDE
+*.swp
+*.swo
+.vscode/
