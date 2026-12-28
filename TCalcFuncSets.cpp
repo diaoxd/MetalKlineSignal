@@ -4,9 +4,7 @@
 #include <stdio.h>
 #include <time.h>
 
-#define LOOKBACK 5
 #define LOGFILE "c:\\tool\\stock\\metal_signal_log.txt"
-#define EPS 0.0001f
 
 // === 通达信内存偏移（已知结构，版本变动需更新）===
 // 基址 = GetModuleHandle(NULL)，即 tdxw.exe 加载基址
@@ -26,6 +24,7 @@
 static float* g_baseKline = NULL;
 static float* g_direction = NULL;
 static int    g_dataLen = 0;
+static int    g_cacheCapacity = 0;
 static int    g_needRecalc = 1;
 
 static void _log(const char* msg)
@@ -40,7 +39,6 @@ static void _log(const char* msg)
 // === 诊断用：打印全量收盘价+下标 ===
 static void _dump_array_direction(int n, float* H, float* L, float* C)
 {
-	char buf[128];
 	FILE* fp = NULL;
 	int i = 0;
 
@@ -55,169 +53,63 @@ static void _dump_array_direction(int n, float* H, float* L, float* C)
 	fclose(fp);
 }
 
-// TDX数据约定：index 0 = 最旧，index 越大 = 越新（越靠近当前）
-// "前一日" = index - 1（更小的index = 更旧的一天）
-// "C >= 前日C" = C[i] >= C[i-1]
-
-// 找第一个转折点：最早局部最低点 + 往后第一根收涨K线
-static int _find_first_turn(int n, float* H, float* L, float* C)
-{
-	int i = 0, j = 0, k = 0;
-	float curLow = 0.0f;
-	int isSwingLow = 0;
-
-	if (n < LOOKBACK * 2 + 1) return -1;
-
-	// 从旧到新遍历，找最早局部最低点（前后各LOOKBACK根K线中最低）
-	for (i = LOOKBACK; i < n - LOOKBACK; i++) {
-		curLow = L[i];
-		isSwingLow = 1;
-		for (j = i - LOOKBACK; j <= i + LOOKBACK; j++) {
-			if (j == i || j < 0 || j >= n) continue;
-			if (L[j] <= curLow + EPS) {
-				isSwingLow = 0;
-				break;
-			}
-		}
-
-		if (isSwingLow) {
-			{
-				char buf[256];
-				//sprintf_s(buf, sizeof(buf), "[find_turn] swing_low at idx=%d L=%.2f\n", i, curLow);
-				//_log(buf);
-			}
-			// 从该低点往新方向找第一根收涨K线（C >= 前日C）
-			for (k = i; k < n; k++) {
-				if (k > 0 && C[k] >= C[k - 1]) {
-					/*{
-						char buf[256];
-						sprintf_s(buf, sizeof(buf), "[find_turn] turn_idx=%d C=%.2f >= prevC=%.2f\n", k, C[k], C[k-1]);
-						_log(buf);
-					}*/
-					return k;
-				}
-			}
-			/*{
-				char buf[256];
-				sprintf_s(buf, sizeof(buf), "[find_turn] no rise after swing, return swing idx=%d\n", i);
-				_log(buf);
-			}*/
-			return i;
-		}
-	}
-
-	// 没找到局部最低点 → 用全局最低点兜底
-	{
-		int lowestIdx = 0;
-		float lowestVal = L[0];
-		for (i = 1; i < n; i++) {
-			if (L[i] < lowestVal) {
-				lowestVal = L[i];
-				lowestIdx = i;
-			}
-		}
-		/*{
-			char buf[256];
-			sprintf_s(buf, sizeof(buf), "[find_turn] fallback global_low idx=%d L=%.2f\n", lowestIdx, lowestVal);
-			_log(buf);
-		}*/
-		for (k = lowestIdx; k < n; k++) {
-			if (k > 0 && C[k] >= C[k - 1]) {
-				/*{
-					char buf[256];
-					sprintf_s(buf, sizeof(buf), "[find_turn] fallback turn_idx=%d C=%.2f\n", k, C[k]);
-					_log(buf);
-				}*/
-				return k;
-			}
-		}
-		/*{
-			char buf[256];
-			sprintf_s(buf, sizeof(buf), "[find_turn] fallback no rise, return lowest idx=%d\n", lowestIdx);
-			_log(buf);
-		}*/
-		return lowestIdx;
-	}
-}
-
-static void _free_cache(void)
-{
-	if (g_baseKline) { delete[] g_baseKline; g_baseKline = NULL; }
-	if (g_direction) { delete[] g_direction; g_direction = NULL; }
-	g_dataLen = 0;
-	g_needRecalc = 1;
-}
-
-// 核心计算：确保缓存已算好，DataLen变化时自动重算
+// TDX数据约定：index 0 = 最旧，index越大 = 越新。
+// 第0根K线建立初始上下边界，后续K线按收盘价突破边界逐根推进。
 static void _ensure_cache(int n, float* H, float* L, float* C)
 {
-	int turnIdx = -1, i = 0;
+	int i = 0;
 	float current_long = 0.0f;
 	float current_short = 0.0f;
 	int current_dir = 0;
 
+	if (n <= 0 || !H || !L || !C)
+		return;
+
 	if (!g_needRecalc && g_dataLen == n && g_baseKline && g_direction)
 		return;
 
-	_free_cache();
-	g_baseKline = new float[n];
-	g_direction = new float[n];
+	if (!g_baseKline || !g_direction || g_cacheCapacity < n) {
+		if (g_baseKline) { delete[] g_baseKline; g_baseKline = NULL; }
+		if (g_direction) { delete[] g_direction; g_direction = NULL; }
+
+		g_baseKline = new float[n];
+		g_direction = new float[n];
+		g_cacheCapacity = n;
+	}
+
 	if (!g_baseKline || !g_direction) return;
 	memset(g_baseKline, 0, n * sizeof(float));
 	memset(g_direction, 0, n * sizeof(float));
 
-	turnIdx = _find_first_turn(n, H, L, C);
-	if (turnIdx < 0) {
-		g_dataLen = n;
-		g_needRecalc = 0;
-		return;
-	}
-
-	// 转折K线 = 第一个基准K线，初始方向做多(1)
-	g_baseKline[turnIdx] = 1.0f;
-	g_direction[turnIdx] = 1.0f;
-
-	// 通道上下轨初始值 = 转折K线的最高/最低价
-	current_long = H[turnIdx];
-	current_short = L[turnIdx];
-	current_dir = 1;
+	// 第0根K线只建立初始边界，方向为0。
+	// 方向将在后续收盘价突破该K线的最高价或最低价时确定。
+	g_baseKline[0] = 1.0f;
+	g_direction[0] = 0.0f;
+	current_long = H[0];
+	current_short = L[0];
 
 	{
 		char buf[256];
-		sprintf_s(buf, sizeof(buf), "[ensure_cache] DataLen=%d turnIdx=%d H=%.2f L=%.2f C=%.2f\n",
-			n, turnIdx, H[turnIdx], L[turnIdx], C[turnIdx]);
+		sprintf_s(buf, sizeof(buf), "[ensure_cache] DataLen=%d initialIdx=0 H=%.2f L=%.2f C=%.2f\n",
+			n, H[0], L[0], C[0]);
 		_log(buf);
 	}
 
-	// 从转折点往新方向（index增大）逐根判断
-	// Long:  C >= 最近基准K线最高价 → 做多基准K线，上下轨重置为该K线H/L
-	// Short: C <= 最近基准K线最低价 → 做空基准K线，上下轨重置为该K线H/L
-	for (i = turnIdx + 1; i < n; i++) {
-		g_direction[i] = (float)current_dir;
-
-		if (C[i] + EPS >= current_long) {
+	// 从旧到新逐根判断。
+	// 收盘价低于当前基准K线最低价，建立新的做空基准K线。
+	// 收盘价高于当前基准K线最高价，建立新的做多基准K线。
+	for (i = 1; i < n; i++) {
+		if (C[i] < current_short) {
 			g_baseKline[i] = 1.0f;
-			/*{
-				char buf[256];
-				sprintf_s(buf, sizeof(buf), "[base] idx=%d LONG  C=%.2f >= long=%.2f  newH=%.2f newL=%.2f\n",
-					i, C[i], current_long, H[i], L[i]);
-				_log(buf);
-			}*/
-			current_long = H[i];
-			current_short = L[i];
-			current_dir = 1;
-		}
-		else if (C[i] <= current_short + EPS) {
-			g_baseKline[i] = 1.0f;
-			/*{
-				char buf[256];
-				sprintf_s(buf, sizeof(buf), "[base] idx=%d SHORT C=%.2f <= short=%.2f  newH=%.2f newL=%.2f\n",
-					i, C[i], current_short, H[i], L[i]);
-				_log(buf);
-			}*/
-			current_long = H[i];
-			current_short = L[i];
 			current_dir = -1;
+			current_long = H[i];
+			current_short = L[i];
+		}
+		else if (C[i] > current_long) {
+			g_baseKline[i] = 1.0f;
+			current_dir = 1;
+			current_long = H[i];
+			current_short = L[i];
 		}
 
 		g_direction[i] = (float)current_dir;
@@ -226,34 +118,6 @@ static void _ensure_cache(int n, float* H, float* L, float* C)
 	g_dataLen = n;
 	g_needRecalc = 0;
 
-	// 输出最近的基准K线和方向摘要（index大 = 靠近当前）
-	{
-		int cnt = 0;
-		char buf[512];
-		int start = 0;
-		//_log("[dump] baseKline/direction (index越大越新, 最后20条):\n");
-		start = n - 20;
-		if (start < 0) start = 0;
-		for (i = start; i < n; i++) {
-			if (g_baseKline[i] > 0.5f || g_direction[i] != 0.0f) {
-			/*	sprintf_s(buf, sizeof(buf), "  idx=%d  base=%.0f  dir=%.0f  C=%.2f H=%.2f L=%.2f\n",
-					i, g_baseKline[i], g_direction[i], C[i], H[i], L[i]);
-				_log(buf);*/
-				cnt++;
-			}
-		}
-		if (cnt == 0) {
-			_log("[dump] (no base klines found)\n");
-		}
-		/*sprintf_s(buf, sizeof(buf), "[dump] total base klines = ");
-		_log(buf);*/
-		cnt = 0;
-		for (i = 0; i < n; i++) {
-			if (g_baseKline[i] > 0.5f) cnt++;
-		}
-		/*sprintf_s(buf, sizeof(buf), "%d / %d\n", cnt, n);
-		_log(buf);*/
-	}
 }
 
 // === 通达信对外函数 ===
